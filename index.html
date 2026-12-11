@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>My health record</title>
   <script src="https://cdn.jsdelivr.net/npm/fhirclient@3.0.1/bundle/fhir-client.js"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
   <style>
     body { margin:0; background:#f3f7f8; color:#153344; font:1.0625rem/1.55 system-ui,sans-serif; }
     main { max-width:45rem; margin:auto; padding:clamp(1rem,5vw,4rem) 1rem; overflow-wrap:anywhere; }
@@ -32,6 +33,20 @@
       .date:empty { display:none; }
       section { padding:1rem; }
     }
+    #summary h3 { font-size:1.08rem; margin:0; }
+    #summary article + article { border-top:1px solid #dce6ea; padding-top:1rem; margin-top:1rem; }
+    #summary ul { padding-left:1.3rem; margin:.5rem 0; }
+    #summary li + li { margin-top:.45rem; }
+    #summary p, #share-status { margin:.5rem 0 0; }
+    #sharing p:first-child { margin-top:0; }
+    summary { cursor:pointer; color:#006660; padding:.5rem 0; }
+    button, textarea { font:inherit; }
+    button { background:#075e5c; color:white; border:0; border-radius:.6rem; padding:.8rem 1.1rem; cursor:pointer; }
+    button:disabled { background:#506570; cursor:default; }
+    #output { margin-top:1rem; }
+    textarea { display:block; box-sizing:border-box; width:100%; color:inherit; padding:.6rem; border:1px solid #506570; border-radius:.5rem; }
+    #qr { padding:1.5rem; background:white; }
+    #qr img, #qr canvas { margin:auto; max-width:100%; height:auto; image-rendering:pixelated; }
   </style>
 </head>
 <body>
@@ -65,6 +80,23 @@
         <div><dt>LDL</dt><dd id="ldl"></dd><dd class="date"></dd></div>
       </dl>
     </section>
+    <div id="week10" hidden>
+      <h2 id="summary-title">Health summary</h2>
+      <section id="summary" aria-labelledby="summary-title" aria-live="polite"></section>
+      <h2 id="share-title">Share your health summary</h2>
+      <section id="sharing" aria-labelledby="share-title">
+        <p>Create a link and QR code to share your health summary with someone you trust.</p>
+        <p>Anyone with the link or QR code may be able to read your shared summary, even after you sign out. It includes your personal details and all retrieved results, including older measurements.</p>
+        <p id="warning"><strong>For demonstration only. Do not upload real patient information.</strong></p>
+        <button type="button" id="share" disabled aria-describedby="warning">Create health link</button>
+        <p role="status" id="share-status">Loading your health summary…</p>
+        <div id="output" hidden>
+          <label for="share-link">Your health link</label>
+          <textarea rows="5" id="share-link" readonly spellcheck="false"></textarea>
+          <div id="qr" role="img" aria-label="Scan this code to open the shared health summary"></div>
+        </div>
+      </section>
+    </div>
     <footer>
       <p>This application uses sample patient data for demonstration purposes only.</p>
     </footer>
@@ -78,6 +110,10 @@
     // Clear the local SMART session and return to the sign-in links.
     function endSession(event) {
       event.preventDefault();
+      session.abort();
+      sample = null;
+      share.disabled = true;
+      clearLink();
       sessionStorage.clear();
       location.replace("./");
     }
@@ -222,14 +258,312 @@
       message.textContent = "";
     }
 
+    // Each row pairs a patient-facing heading with a FHIR type and its LOINC document section.
+    const sections = [
+      ["Condition", "Health conditions", "11450-4"],
+      ["AllergyIntolerance", "Allergies", "48765-2"],
+      ["MedicationRequest", "Medications", "10160-0"],
+      ["Immunization", "Immunizations", "11369-6"],
+      ["Observation", "Test results", "30954-2"]
+    ];
+    const share = document.getElementById("share");
+    const shareStatus = document.getElementById("share-status");
+    const output = document.getElementById("output");
+    const linkBox = document.getElementById("share-link");
+    const qr = document.getElementById("qr");
+    const session = new AbortController();
+    let sample = null;
+
+    // Remove the link, QR code and its hover text so another visitor cannot see them.
+    function clearLink() {
+      output.hidden = true;
+      linkBox.value = "";
+      qr.replaceChildren();
+      qr.removeAttribute("title");
+      shareStatus.textContent = "";
+    }
+
+    // Match only the exact simulated server configured by launch.html, never an arbitrary issuer.
+    function courseServer(client) {
+      const options = [3, "", "", "AUTO", 0, 0, 0, "", "", "", "", "", "", "", 0, 1, ""];
+      const demo = "https://launch.smarthealthit.org/v/r4/sim/" +
+        base64url(new TextEncoder().encode(JSON.stringify(options))) + "/fhir";
+      return client.state.serverUrl.replace(/\/$/, "") === demo;
+    }
+
+    // Request one type for the signed-in patient. Read every search page before reporting an empty list.
+    async function search(client, type) {
+      const base = client.state.serverUrl.replace(/\/$/, "") + "/";
+      const patient = "Patient/" + client.patient.id;
+      let url = base + type + "?" + new URLSearchParams({patient:client.patient.id, _count:100});
+      const visited = new Set();
+      const rows = [];
+      while (url) {
+        if (!url.startsWith(base) || visited.has(url) || session.signal.aborted) throw new Error("Invalid page");
+        visited.add(url);
+        const page = await client.request(url);
+        if (page?.resourceType !== "Bundle" || page.type !== "searchset") throw new Error("Search failed");
+        for (const entry of page.entry || []) {
+          if (entry.search?.mode === "include") continue;
+          const item = entry.resource;
+          if (item?.resourceType === "OperationOutcome") {
+            if (item.issue?.some(issue => ["fatal", "error"].includes(issue.severity))) throw new Error("Search failed");
+            continue;
+          }
+          if (item?.resourceType !== type) throw new Error("Unexpected result");
+          const ref = (item.subject || item.patient)?.reference;
+          if (ref !== patient && ref !== base + patient) throw new Error("Patient mismatch");
+          if ([item.status, item.verificationStatus, item.clinicalStatus].some(value =>
+            value === "entered-in-error" || value?.coding?.some(c => c.code === "entered-in-error"))) continue;
+          if (type === "Observation" && item.status === "cancelled") continue;
+          rows.push(item);
+        }
+        const next = page.link?.find(link => link.relation === "next");
+        if (next && !next.url) throw new Error("Missing next page");
+        url = next ? new URL(next.url, url).href : null;
+      }
+      return rows;
+    }
+
+    // Prefer the written name of a code so patients see words instead of a code number.
+    function codeText(concept) {
+      return concept?.text || concept?.coding?.find(c => c.display)?.display || concept?.coding?.[0]?.code;
+    }
+
+    // Read a medication name from the order or its contained medication without another request.
+    function medicine(item) {
+      const ref = item.medicationReference;
+      const contained = item.contained?.find(m => m.resourceType === "Medication" && "#" + m.id === ref?.reference);
+      return item.medicationCodeableConcept || contained?.code || {text:ref?.display || "Medication name unavailable"};
+    }
+
+    // Show a test's number and unit, written result, or an explicit missing value.
+    function resultValue(item) {
+      const q = item.valueQuantity;
+      if (q?.value != null) return ((q.comparator || "") + q.value + " " + unit(q)).trim();
+      return item.valueString || codeText(item.valueCodeableConcept) ||
+        String(item.valueBoolean ?? item.valueInteger ?? missing);
+    }
+
+    // Read the label, status and available date so past orders and missed vaccinations have context.
+    function clinicalLine(item) {
+      const name = codeText(item.code || item.vaccineCode || item.medicationCodeableConcept) || "Name unavailable";
+      const date = displayDate(timestamp(item) || item.authoredOn || item.occurrenceDateTime ||
+        item.recordedDate || item.onsetDateTime || item.effectivePeriod?.start);
+      let status = codeText(item.clinicalStatus) || item.status;
+      let label = name;
+      if (item.resourceType === "Observation") {
+        const parts = item.component?.map(part => (codeText(part.code) || "Result") + ": " + resultValue(part));
+        label += ": " + (parts?.length ? parts.join(", ") : resultValue(item));
+      }
+      if (item.resourceType === "MedicationRequest") label = codeText(medicine(item));
+      if (item.doNotPerform) status = "Order marked do not perform";
+      if (status === "not-done") status = "Not given";
+      return [label, status, date].filter(Boolean).join(" · ");
+    }
+
+    // Put plain text into the page, keeping clinical text separate from HTML.
+    function addText(parent, tag, text) {
+      const node = document.createElement(tag);
+      node.textContent = text;
+      parent.append(node);
+      return node;
+    }
+
+    // Show each search independently. A failed page must never look like an empty clinical history.
+    async function loadSection(client, [type, title]) {
+      const article = addText(document.getElementById("summary"), "article", "");
+      addText(article, "h3", title);
+      const status = addText(article, "p", "Loading…");
+      try {
+        const rows = await search(client, type);
+        const visible = type === "Observation" ? rows.filter(item => !measurement(item)).sort(newestFirst) : rows;
+        if (!visible.length) {
+          status.textContent = type === "Observation" ? "No additional test results recorded." : "No information recorded.";
+        } else {
+          const list = document.createElement("ul");
+          for (const item of visible.slice(0, 4)) addText(list, "li", clinicalLine(item));
+          if (visible.length > 4) {
+            const more = addText(article, "details", "");
+            addText(more, "summary", "Show more (" + (visible.length - 4) + ")");
+            const rest = addText(more, "ul", "");
+            for (const item of visible.slice(4)) addText(rest, "li", clinicalLine(item));
+            article.insertBefore(list, more);
+          } else article.append(list);
+          status.remove();
+        }
+        return rows;
+      } catch {
+        status.textContent = "We couldn’t load this information. Please try again later.";
+        return null;
+      }
+    }
+
+    // Enable sharing only when the patient ID, course server and all five searches check out.
+    async function loadSummary(client, patient) {
+      document.getElementById("week10").hidden = false;
+      const groups = await Promise.all(sections.map(section => loadSection(client, section)));
+      if (session.signal.aborted) return;
+      if (groups.includes(null)) {
+        shareStatus.textContent = "Some information couldn’t be loaded. Reload the page before sharing.";
+      } else if (!courseServer(client) || patient.resourceType !== "Patient" || patient.id !== client.patient.id) {
+        shareStatus.textContent = "Sharing is available only for sample records in the course demonstration.";
+      } else {
+        sample = {patient, groups};
+        shareStatus.textContent = "Your summary is ready to share.";
+        share.disabled = false;
+      }
+    }
+
+    // Copy only clinical fields used in the summary. Leave out server links, extensions and source identifiers.
+    function clinicalCopy(item, patientRef) {
+      const fields = {
+        Patient: "name gender birthDate",
+        Condition: "code clinicalStatus verificationStatus onsetDateTime recordedDate abatementDateTime",
+        AllergyIntolerance: "code clinicalStatus verificationStatus type category criticality recordedDate reaction",
+        MedicationRequest: "status intent authoredOn doNotPerform",
+        Immunization: "status vaccineCode occurrenceDateTime occurrenceString",
+        Observation: "status code effectiveDateTime effectivePeriod issued valueQuantity valueString valueCodeableConcept valueInteger valueBoolean interpretation dataAbsentReason component"
+      };
+      const type = item.resourceType;
+      const copy = {resourceType:type};
+      for (const field of fields[type].split(" ")) {
+        if (item[field] !== undefined) copy[field] = item[field];
+      }
+      if (type === "MedicationRequest") copy.medicationCodeableConcept = medicine(item);
+      if (type !== "Patient") {
+        const field = ["Immunization", "AllergyIntolerance"].includes(type) ? "patient" : "subject";
+        copy[field] = patientRef;
+      }
+      // Drop optional nested metadata and references, including reaction notes with outside authors.
+      return JSON.parse(JSON.stringify(copy, (key, value) =>
+        ["extension", "modifierExtension", "identifier", "note"].includes(key) || key.startsWith("_") ? undefined : value));
+    }
+
+    // Assign each entry a fresh local address. The document never needs the original server to resolve it.
+    function documentEntry(resource) {
+      const id = crypto.randomUUID();
+      return {fullUrl:"urn:uuid:" + id, resource:{...resource, id}};
+    }
+
+    // Assemble an IPS-style R4 document, with the table of contents first and patient and section links inside it.
+    function ipsBundle(data) {
+      const patient = documentEntry(clinicalCopy(data.patient));
+      const subject = {reference:patient.fullUrl};
+      const date = new Date().toISOString();
+      const composition = {
+        resourceType:"Composition", status:"final", date, subject, author:[subject],
+        title:"International Patient Summary",
+        type:{coding:[{system:"http://loinc.org", code:"60591-5"}]}, section:[]
+      };
+      const entries = [documentEntry(composition), patient];
+      for (const [i, [, title, code]] of sections.entries()) {
+        const section = {title, code:{coding:[{system:"http://loinc.org", code}]}};
+        const links = [];
+        for (const item of data.groups[i]) {
+          const entry = documentEntry(clinicalCopy(item, subject));
+          entries.push(entry);
+          links.push({reference:entry.fullUrl});
+        }
+        if (links.length) section.entry = links;
+        else {
+          section.text = {status:"generated", div:'<div xmlns="http://www.w3.org/1999/xhtml">No information recorded.</div>'};
+          section.emptyReason = {coding:[{system:"http://terminology.hl7.org/CodeSystem/list-empty-reason", code:"unavailable"}]};
+        }
+        composition.section.push(section);
+      }
+      return {
+        resourceType:"Bundle", type:"document", timestamp:date,
+        identifier:{system:"urn:ietf:rfc:3986", value:"urn:uuid:" + crypto.randomUUID()},
+        entry:entries
+      };
+    }
+
+    // Convert bytes into URL-safe text for the encrypted file and link without overflowing on large records.
+    function base64url(bytes) {
+      let binary = "";
+      for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i + 8192));
+      return btoa(binary).replace(/=+$/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+    }
+
+    // Encrypt the document in this browser as compact JWE. Authenticate the header and keep the key in the link.
+    async function encryptSummary(bundle) {
+      const encoder = new TextEncoder();
+      const bytes = crypto.getRandomValues(new Uint8Array(32));
+      const key = await crypto.subtle.importKey("raw", bytes, "AES-GCM", false, ["encrypt"]);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const header = base64url(encoder.encode(JSON.stringify({alg:"dir", enc:"A256GCM", cty:"application/fhir+json"})));
+      const sealed = new Uint8Array(await crypto.subtle.encrypt({
+        name:"AES-GCM", iv, additionalData:encoder.encode(header), tagLength:128
+      }, key, encoder.encode(JSON.stringify(bundle))));
+      const token = [header, "", base64url(iv), base64url(sealed.subarray(0, -16)), base64url(sealed.subarray(-16))].join(".");
+      return {token, key:base64url(bytes)};
+    }
+
+    // Draw the viewer address locally so a QR service never receives the link or key.
+    function drawQr(viewer) {
+      new QRCode(qr, {text:viewer, width:320, height:320, correctLevel:QRCode.CorrectLevel.L});
+    }
+
+    // Request an empty demo link, then send only ciphertext using the host's own temporary upload credential.
+    async function uploadEncrypted(token) {
+      const host = "https://api.vaxx.link/api/shl";
+      const options = {method:"POST", credentials:"omit", redirect:"error", referrerPolicy:"no-referrer",
+        signal:session.signal};
+      const created = await fetch(host, {...options, headers:{"Content-Type":"application/json"}, body:"{}"});
+      if (!created.ok) throw new Error("Link unavailable");
+      const {id, managementToken} = await created.json();
+      if (typeof id !== "string" || !/^[A-Za-z0-9_-]+$/.test(id) || !managementToken) throw new Error("Invalid link");
+      const url = host + "/" + id;
+      const uploaded = await fetch(url + "/file", {...options, body:token, headers:{
+        "Content-Type":"application/fhir+json", Authorization:"Bearer " + managementToken
+      }});
+      if (!uploaded.ok) throw new Error("Upload failed");
+      return url;
+    }
+
+    // Ask first. Only a confirmed click on a ready sample record can create a viewer link and QR code.
+    async function createHealthLink() {
+      if (!sample || share.disabled || session.signal.aborted) return;
+      if (!window.confirm("Confirm this is sample data only. Upload the encrypted summary to the public course demonstration service? Anyone with the link or QR code may read it.")) return;
+      share.disabled = true;
+      clearLink();
+      try {
+        shareStatus.textContent = "Protecting your sample summary…";
+        const sealed = await encryptSummary(ipsBundle(sample));
+        if (session.signal.aborted) return;
+        shareStatus.textContent = "Uploading the encrypted sample summary…";
+        const url = await uploadEncrypted(sealed.token);
+        if (session.signal.aborted) return;
+        const payload = {url, key:sealed.key, label:"International Patient Summary"};
+        const shlink = "shlink:/" + base64url(new TextEncoder().encode(JSON.stringify(payload)));
+        const viewer = "https://viewer.tcpdev.org/shlink.html#" + shlink;
+        linkBox.value = viewer;
+        output.hidden = false;
+        try {
+          drawQr(viewer);
+          shareStatus.textContent = "Your link is ready. Copy it or scan the QR code.";
+        } catch {
+          qr.replaceChildren();
+          shareStatus.textContent = "Your link is ready. The QR code couldn’t be displayed. Copy the link below.";
+        }
+      } catch {
+        if (!session.signal.aborted) shareStatus.textContent = "We couldn’t create a link. Please try again later.";
+      } finally {
+        if (!session.signal.aborted) share.disabled = false;
+      }
+    }
+
+    share.addEventListener("click", createHealthLink);
+
     // Resume SMART sign-in and read Patient first. Name, gender, birth date and age stay visible if results fail.
     async function start() {
-      let client;
+      let client, patient;
       try {
         client = await FHIR.oauth2.ready();
         signOut.hidden = false;
         if (!client.patient.id) throw new Error("Missing patient");
-        const patient = await client.patient.read();
+        patient = await client.patient.read();
         document.getElementById("name").textContent = patientName(patient);
         document.getElementById("gender").textContent = patient.gender || missing;
         document.getElementById("birth").textContent = displayDate(patient.birthDate) || missing;
@@ -242,6 +576,9 @@
           ? "We couldn't open your record. Please sign in again." : "";
         return;
       }
+      loadSummary(client, patient).catch(() => {
+        shareStatus.textContent = "We couldn’t prepare your summary. Please reload the page.";
+      });
       message.textContent = "Loading recent results…";
       try {
         await loadResults(client);
