@@ -103,7 +103,7 @@
   </main>
   <script>
     const missing = "Not recorded";
-    const codes = ["8302-2", "85354-9", "8480-6", "8462-4", "2085-9", "13457-7"];
+    const codes = ["8302-2", "85354-9", "55284-4", "8480-6", "8462-4", "2085-9", "13457-7"];
     const message = document.getElementById("status");
     const signOut = document.getElementById("sign-out");
 
@@ -153,7 +153,10 @@
     // Read code.coding on an Observation or panel component to identify one of the requested measurements.
     function measurement(item) {
       for (const coding of item.code?.coding || []) {
-        if ((!coding.system || coding.system === "http://loinc.org") && codes.includes(coding.code)) return coding.code;
+        if (coding.system && !/^https?:\/\/loinc\.org\/?$/i.test(coding.system)) continue;
+        // Some older records group the same two components under a legacy LOINC heading.
+        if (coding.code === "55284-4") return "85354-9";
+        if (codes.includes(coding.code)) return coding.code;
       }
     }
 
@@ -167,10 +170,28 @@
       return q.unit || q.code || "";
     }
 
+    // Format only the displayed number. Keep precise limits and small values that would round to zero.
+    function displayNumber(item, q) {
+      const code = measurement(item);
+      const value = q.value;
+      if (!Number.isFinite(value)) return String(value);
+      const pressure = code === "8480-6" || code === "8462-4";
+      if (pressure || ["8302-2", "2085-9", "13457-7"].includes(code)) {
+        const digits = pressure ? 0 : 1;
+        const shown = value.toLocaleString("en-US", {
+          useGrouping:false, minimumFractionDigits:digits, maximumFractionDigits:digits
+        });
+        if ((!q.comparator || Number(shown) === value) && (!value || Number(shown))) return shown;
+      }
+      // Remove floating-point noise only when a much shorter number differs by at most one relative epsilon.
+      const short = Number(value.toPrecision(12));
+      return String(Math.abs(value - short) <= Math.abs(value) * Number.EPSILON ? short : value);
+    }
+
     // Show the latest valueQuantity and date, keeping zeros and any less-than or greater-than signs.
     function showRow(id, item, q = item?.valueQuantity) {
       const cell = document.getElementById(id);
-      cell.textContent = q?.value == null ? missing : ((q.comparator || "") + q.value + " " + unit(q)).trim();
+      cell.textContent = q?.value == null ? missing : ((q.comparator || "") + displayNumber(item, q) + " " + unit(q)).trim();
       cell.nextElementSibling.textContent = displayDate(timestamp(item));
     }
 
@@ -181,7 +202,7 @@
       if (!Number.isFinite(a?.value) || !Number.isFinite(b?.value)) return null;
       if (unit(a) && unit(b) && unit(a) !== unit(b) && !(a.code && a.code === b.code)) return null;
       return {
-        value: (a.comparator || "") + a.value + "/" + (b.comparator || "") + b.value,
+        value: (a.comparator || "") + displayNumber(top, a) + "/" + (b.comparator || "") + displayNumber(bottom, b),
         unit: unit(a) || unit(b)
       };
     }
@@ -198,11 +219,12 @@
       const groups = new Map();
       for (const item of readings.sort(newestFirst)) {
         const code = measurement(item);
-        if (code === "85354-9") {
+        if (code === "85354-9" || !code) {
           const parts = item.component || [];
-          const top = parts.find(part => measurement(part) === "8480-6");
-          const bottom = parts.find(part => measurement(part) === "8462-4");
-          const value = pressureValue(top, bottom);
+          const top = parts.filter(part => measurement(part) === "8480-6");
+          const bottom = parts.filter(part => measurement(part) === "8462-4");
+          if (top.length !== 1 || bottom.length !== 1) continue;
+          const value = pressureValue(top[0], bottom[0]);
           if (value) return showRow("pressure", item, value);
           continue;
         }
@@ -226,18 +248,26 @@
       showRow("pressure", null, null);
     }
 
-    // Search all pages of this patient's Observations. Keep all pressure candidates and the newest other results.
-    async function loadResults(client) {
-      const id = client.patient.id;
-      const query = new URLSearchParams({patient:id, code:codes.join(",")});
-      const observations = await client.request("Observation?" + query, {flat:true, pageLimit:0});
+    // Use the same validated observations as the summary. A narrower search can still show recent
+    // measurements after a page fails, but its results never populate the document or enable sharing.
+    async function loadResults(client, allObservations) {
+      let observations;
+      try {
+        observations = await allObservations;
+      } catch {
+        observations = await search(client, "Observation", codes.join(","));
+        if (!observations.length) throw new Error("Incomplete observation search");
+      }
       const latest = {};
       const pressure = [];
       for (const item of observations) {
-        if (item.resourceType !== "Observation" || ["cancelled","entered-in-error"].includes(item.status)) continue;
-        const ref = item.subject?.reference;
-        if (ref && ref !== "Patient/" + id && ref !== client.state.serverUrl.replace(/\/$/, "") + "/Patient/" + id) continue;
         const code = measurement(item);
+        // A locally named panel may still carry both standard LOINC components in one observation.
+        if (!code && item.component?.some(part => measurement(part) === "8480-6") &&
+            item.component.some(part => measurement(part) === "8462-4")) {
+          pressure.push(item);
+          continue;
+        }
         if (!code) continue;
         if (["85354-9", "8480-6", "8462-4"].includes(code)) {
           pressure.push(item);
@@ -292,10 +322,12 @@
     }
 
     // Request one type for the signed-in patient. Read every search page before reporting an empty list.
-    async function search(client, type) {
+    async function search(client, type, filter) {
       const base = client.state.serverUrl.replace(/\/$/, "") + "/";
       const patient = "Patient/" + client.patient.id;
-      let url = base + type + "?" + new URLSearchParams({patient:client.patient.id, _count:100});
+      const query = new URLSearchParams({patient:client.patient.id, _count:type === "Observation" ? 50 : 100});
+      if (filter) query.set("code", filter);
+      let url = base + type + "?" + query;
       const visited = new Set();
       const rows = [];
       while (url) {
@@ -303,6 +335,8 @@
         visited.add(url);
         const page = await client.request(url);
         if (page?.resourceType !== "Bundle" || page.type !== "searchset") throw new Error("Search failed");
+        if (page.entry != null && !Array.isArray(page.entry)) throw new Error("Invalid entries");
+        if (page.link != null && !Array.isArray(page.link)) throw new Error("Invalid page links");
         for (const entry of page.entry || []) {
           if (entry.search?.mode === "include") continue;
           const item = entry.resource;
@@ -311,7 +345,9 @@
             continue;
           }
           if (item?.resourceType !== type) throw new Error("Unexpected result");
-          const ref = (item.subject || item.patient)?.reference;
+          // A historical version still belongs to the same exact patient at the same server.
+          const owner = ["Immunization", "AllergyIntolerance"].includes(type) ? item.patient : item.subject;
+          const ref = owner?.reference?.replace(/\/_history\/[A-Za-z0-9.-]{1,64}$/, "");
           if (ref !== patient && ref !== base + patient) throw new Error("Patient mismatch");
           if ([item.status, item.verificationStatus, item.clinicalStatus].some(value =>
             value === "entered-in-error" || value?.coding?.some(c => c.code === "entered-in-error"))) continue;
@@ -319,7 +355,10 @@
           rows.push(item);
         }
         const next = page.link?.find(link => link.relation === "next");
-        if (next && !next.url) throw new Error("Missing next page");
+        if (next && (typeof next.url !== "string" || !next.url.trim())) throw new Error("Missing next page");
+        if (!next && !rows.length && page.total > 0 && !page.entry?.length && visited.size === 1) {
+          throw new Error("Missing search results");
+        }
         url = next ? new URL(next.url, url).href : null;
       }
       return rows;
@@ -340,7 +379,7 @@
     // Show a test's number and unit, written result, or an explicit missing value.
     function resultValue(item) {
       const q = item.valueQuantity;
-      if (q?.value != null) return ((q.comparator || "") + q.value + " " + unit(q)).trim();
+      if (q?.value != null) return ((q.comparator || "") + displayNumber(item, q) + " " + unit(q)).trim();
       return item.valueString || codeText(item.valueCodeableConcept) ||
         String(item.valueBoolean ?? item.valueInteger ?? missing);
     }
@@ -371,12 +410,12 @@
     }
 
     // Show each search independently. A failed page must never look like an empty clinical history.
-    async function loadSection(client, [type, title]) {
+    async function loadSection(client, [type, title], allObservations) {
       const article = addText(document.getElementById("summary"), "article", "");
       addText(article, "h3", title);
       const status = addText(article, "p", "Loading…");
       try {
-        const rows = await search(client, type);
+        const rows = type === "Observation" ? await allObservations : await search(client, type);
         const visible = type === "Observation" ? rows.filter(item => !measurement(item)).sort(newestFirst) : rows;
         if (!visible.length) {
           status.textContent = type === "Observation" ? "No additional test results recorded." : "No information recorded.";
@@ -400,9 +439,9 @@
     }
 
     // Enable sharing only when the patient ID, course server and all five searches check out.
-    async function loadSummary(client, patient) {
+    async function loadSummary(client, patient, allObservations) {
       document.getElementById("week10").hidden = false;
-      const groups = await Promise.all(sections.map(section => loadSection(client, section)));
+      const groups = await Promise.all(sections.map(section => loadSection(client, section, allObservations)));
       if (session.signal.aborted) return;
       if (groups.includes(null)) {
         shareStatus.textContent = "Some information couldn’t be loaded. Reload the page before sharing.";
@@ -604,6 +643,7 @@
         signOut.hidden = false;
         if (!client.patient.id) throw new Error("Missing patient");
         patient = await client.patient.read();
+        if (patient.resourceType !== "Patient" || patient.id !== client.patient.id) throw new Error("Patient mismatch");
         document.getElementById("name").textContent = patientName(patient);
         document.getElementById("gender").textContent = patient.gender || missing;
         document.getElementById("birth").textContent = displayDate(patient.birthDate) || missing;
@@ -616,12 +656,13 @@
           ? "We couldn't open your record. Please sign in again." : "";
         return;
       }
-      loadSummary(client, patient).catch(() => {
+      const allObservations = search(client, "Observation");
+      loadSummary(client, patient, allObservations).catch(() => {
         shareStatus.textContent = "We couldn’t prepare your summary. Please reload the page.";
       });
       message.textContent = "Loading recent results…";
       try {
-        await loadResults(client);
+        await loadResults(client, allObservations);
       } catch {
         message.textContent = "We couldn't load your recent results. Please try again later.";
       }
