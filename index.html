@@ -134,53 +134,84 @@
       cell.nextElementSibling.textContent = displayDate(timestamp(item));
     }
 
-    // Read panel components first. Only pair separate readings from the same time to show a single blood pressure.
-    function showPressure(latest) {
-      const panel = latest["85354-9"];
-      let top = latest["8480-6"];
-      let bottom = latest["8462-4"];
-      if (panel) {
-        top = bottom = undefined;
-        for (const part of panel.component || []) {
-          if (measurement(part) === "8480-6") top = part;
-          if (measurement(part) === "8462-4") bottom = part;
-        }
-      }
+    // Read both valueQuantity fields. Only show a fraction when both numbers have compatible units.
+    function pressureValue(top, bottom) {
       const a = top?.valueQuantity;
       const b = bottom?.valueQuantity;
-      const paired = panel || Date.parse(timestamp(top)) === Date.parse(timestamp(bottom));
-      const compatible = a && b && (!unit(a) || !unit(b) || unit(a) === unit(b) || (a.code && a.code === b.code));
-      if (!paired || !compatible || a.value == null || b.value == null) {
-        showRow("pressure", panel, null);
-        return;
-      }
-      showRow("pressure", panel || top, {
+      if (!Number.isFinite(a?.value) || !Number.isFinite(b?.value)) return null;
+      if (unit(a) && unit(b) && unit(a) !== unit(b) && !(a.code && a.code === b.code)) return null;
+      return {
         value: (a.comparator || "") + a.value + "/" + (b.comparator || "") + b.value,
         unit: unit(a) || unit(b)
-      });
+      };
     }
 
-    // Search all pages of this patient's Observations. Keep the newest resource per code for the four rows.
+    // Sort by effectiveDateTime or issued so the newest complete reading appears first.
+    function newestFirst(left, right) {
+      const a = Date.parse(timestamp(left));
+      const b = Date.parse(timestamp(right));
+      return (Number.isFinite(b) ? b : Number.MIN_SAFE_INTEGER) - (Number.isFinite(a) ? a : Number.MIN_SAFE_INTEGER);
+    }
+
+    // Check each panel's own components first. Never fill a missing component from another reading.
+    function showPressure(readings) {
+      const groups = new Map();
+      for (const item of readings.sort(newestFirst)) {
+        const code = measurement(item);
+        if (code === "85354-9") {
+          const parts = item.component || [];
+          const top = parts.find(part => measurement(part) === "8480-6");
+          const bottom = parts.find(part => measurement(part) === "8462-4");
+          const value = pressureValue(top, bottom);
+          if (value) return showRow("pressure", item, value);
+          continue;
+        }
+
+        // A shared release time or calendar date alone cannot establish a shared measurement time.
+        const time = Date.parse(item.effectiveDateTime);
+        if (!item.effectiveDateTime?.includes("T") || !Number.isFinite(time)) continue;
+        if (!groups.has(time)) groups.set(time, {});
+        const group = groups.get(time);
+        if (group[code]) group.ambiguous = true;
+        group[code] = item;
+      }
+
+      // Groups are newest first. Skip ambiguous times instead of guessing which readings belong together.
+      for (const group of groups.values()) {
+        if (group.ambiguous) continue;
+        const top = group["8480-6"];
+        const value = pressureValue(top, group["8462-4"]);
+        if (value) return showRow("pressure", top, value);
+      }
+      showRow("pressure", null, null);
+    }
+
+    // Search all pages of this patient's Observations. Keep all pressure candidates and the newest other results.
     async function loadResults(client) {
       const id = client.patient.id;
       const query = new URLSearchParams({patient:id, code:codes.join(",")});
       const observations = await client.request("Observation?" + query, {flat:true, pageLimit:0});
       const latest = {};
+      const pressure = [];
       for (const item of observations) {
         if (item.resourceType !== "Observation" || ["cancelled","entered-in-error"].includes(item.status)) continue;
         const ref = item.subject?.reference;
         if (ref && ref !== "Patient/" + id && ref !== client.state.serverUrl.replace(/\/$/, "") + "/Patient/" + id) continue;
         const code = measurement(item);
         if (!code) continue;
+        if (["85354-9", "8480-6", "8462-4"].includes(code)) {
+          pressure.push(item);
+          continue;
+        }
         const previous = Date.parse(timestamp(latest[code]));
         if (!Number.isFinite(previous) || Date.parse(timestamp(item)) > previous) latest[code] = item;
       }
-      if (!Object.keys(latest).length) {
+      if (!pressure.length && !Object.keys(latest).length) {
         message.textContent = "This sandbox patient has no matching observations.";
         return;
       }
       showRow("height", latest["8302-2"]);
-      showPressure(latest);
+      showPressure(pressure);
       showRow("hdl", latest["2085-9"]);
       showRow("ldl", latest["13457-7"]);
       document.getElementById("results").hidden = false;
