@@ -479,6 +479,46 @@
       };
     }
 
+    // Run testIpsReferences() manually in the console. It uses only made-up records and never uploads.
+    function testIpsReferences() {
+      const expected = [
+        ["Condition", "subject", "11450-4"],
+        ["AllergyIntolerance", "patient", "48765-2"],
+        ["MedicationRequest", "subject", "10160-0"],
+        ["Immunization", "patient", "11369-6"],
+        ["Observation", "subject", "30954-2"]
+      ];
+      const groups = expected.map(([resourceType, field]) => [
+        {resourceType, [field]:{reference:"Patient/mock"}}
+      ]);
+      const bundle = ipsBundle({patient:{resourceType:"Patient", id:"mock"}, groups});
+      const entries = new Map(bundle.entry.map(item => [item.fullUrl, item.resource]));
+      const composition = bundle.entry[0].resource;
+      const patients = bundle.entry.filter(item => item.resource.resourceType === "Patient");
+      if (entries.size !== bundle.entry.length || entries.size !== expected.length + 2 ||
+          composition.resourceType !== "Composition" || patients.length !== 1 ||
+          composition.section.length !== expected.length) throw new Error("Unexpected document entries");
+
+      // A single Reference object must contain a string pointing to an entry of the expected type.
+      function resolve(ref, type) {
+        if (typeof ref?.reference !== "string" || entries.get(ref.reference)?.resourceType !== type) {
+          throw new Error("Invalid document reference to " + type);
+        }
+        return entries.get(ref.reference);
+      }
+
+      resolve(composition.subject, "Patient");
+      resolve(composition.author[0], "Patient");
+      for (const [type, field, code] of expected) {
+        const section = composition.section.find(s => s.code.coding[0].code === code);
+        if (section?.entry?.length !== 1) throw new Error("Missing section entry for " + type);
+        const item = resolve(section.entry[0], type);
+        if (("patient" in item) === ("subject" in item)) throw new Error("Unexpected patient fields on " + type);
+        resolve(item[field], "Patient");
+      }
+      return "All mock patient and section references resolved.";
+    }
+
     // Convert bytes into URL-safe text for the encrypted file and link without overflowing on large records.
     function base64url(bytes) {
       let binary = "";
