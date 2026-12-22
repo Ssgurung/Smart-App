@@ -63,7 +63,7 @@ That retry cannot complete the summary or enable sharing.
 ### How measurements are selected
 
 - `measurement()` checks coded measurements. For height (`8302-2`), HDL (`2085-9`) and LDL (`13457-7`), the app selects the newest result using `effectiveDateTime`, falling back to `issued`.
-- `showPressure()` prefers the newest complete blood pressure panel. It recognizes LOINC `85354-9`, the older grouping `55284-4` and locally named panels with both recognized components. It looks for one systolic (`8480-6`) and one diastolic (`8462-4`) value with compatible units.
+- `showPressure()` prefers the newest complete blood pressure panel. It recognizes LOINC `85354-9`, the older grouping `55284-4` and locally named panels with both recognized components. It looks for one systolic (`8480-6`) and one diastolic (`8462-4`) value with compatible units. Some sandbox records may still show “Not recorded” if the app cannot recognize the panel or pair its components.
 - If no complete panel is available, separate measurements must have the same measurement time and an unambiguous pair. A shared date or release time alone is insufficient.
 
 ## Requirement 3: SMART workflow and settings
@@ -92,7 +92,7 @@ Both pages load the SMART JavaScript client **`fhirclient` 3.0.1**. The browser 
 | `patient/MedicationRequest.read` | Read medication orders. |
 | `patient/Immunization.read` | Read vaccination records. |
 
-After approval, the browser returns with a short-lived authorization code. The SDK exchanges it at the token endpoint, obtains the access token and patient context, and sends the token with authorized FHIR requests. The code itself cannot read the record.
+After approval, the browser returns with a short-lived authorization code. During `FHIR.oauth2.ready()`, the SDK exchanges that code for an access token and receives the patient context. The SDK sends the token with `client.patient.read()` to read the selected patient’s record and with `client.request()` to search for that patient’s clinical information. The server limits access to the permissions it granted.
 
 **PKCE** (Proof Key for Code Exchange) ties the code exchange to the browser that started it. The app leaves `pkceMode` unset. In [SDK version 3.0.1](https://github.com/smart-on-fhir/client-js/blob/v3.0.1/src/smart.ts), the default uses a challenge when discovery advertises `S256`. In that case the SDK sends a challenge during authorization and the matching verifier during the token exchange. Whether a particular launch used PKCE requires checking that session.
 
